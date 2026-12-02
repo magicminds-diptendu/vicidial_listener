@@ -4,6 +4,8 @@ from config.settings import settings
 from services.logger_service import logger
 from services.vicidial_service import VicidialService
 from services.agc_service import AGCService
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 
 class LeadSyncService:
@@ -15,7 +17,21 @@ class LeadSyncService:
         self.crm_webhook_url = settings.CRM_WEBHOOK_URL
 
         # Persistent HTTP Session for optimal performance
-        self.http_session = requests.Session()
+        self.http_session = self._build_http_session()
+        
+    def _build_http_session(self) -> requests.Session:
+        session = requests.Session()
+        retry = Retry(
+            total=3,
+            backoff_factor=0.5,
+            status_forcelist=[502, 503, 504],
+            allowed_methods=["POST"],
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        return session
 
     def get_lead_info_from_vicidial(self, phone_number):
         logger.debug(f"Fetching lead info from Vicidial for phone: {phone_number}")
