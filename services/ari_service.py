@@ -21,21 +21,38 @@ class ARIService:
         self._ws_thread = None
         self._ws = None
         self._stop_event = threading.Event()
+        self._connected = False
+
+        # Keepalive / reconnect tuning
+        self.ping_interval = 30  # seconds between keepalive pings
+        self.ping_timeout = 10  # seconds to wait for pong before dropping
+        self.reconnect_min_delay = 1  # first retry delay (seconds)
+        self.reconnect_max_delay = 30  # backoff cap (seconds)
 
     # WebSocket Event Callbacks
     def _on_ws_open(self, ws):
+        self._connected = True
         logger.info(f"ARI Stasis App '{self.app_name}' successfully registered!")
 
     def _on_ws_error(self, ws, error):
         logger.error(f"ARI WebSocket Error: {error}")
 
     def _on_ws_close(self, ws, close_status_code, close_msg):
-        logger.warning("ARI WebSocket Connection Closed.")
+        logger.warning(
+            f"ARI WebSocket Connection Closed (code={close_status_code}, msg={close_msg})."
+        )
 
     # Connection & Service Handlers
     def _run_websocket(self):
-        """Maintains an active WebSocket Stasis connection to register application in Asterisk."""
+        """Maintains an active WebSocket Stasis connection to register application in Asterisk.
+
+        Reconnects with exponential backoff; the delay resets after every
+        successful connection so a one-off drop (e.g. Asterisk reload) is
+        retried quickly.
+        """
+        delay = self.reconnect_min_delay
         while not self._stop_event.is_set():
+            self._connected = False
             try:
                 logger.info(
                     f"Connecting ARI Stasis WebSocket for app '{self.app_name}'..."
@@ -46,13 +63,26 @@ class ARIService:
                     on_error=self._on_ws_error,
                     on_close=self._on_ws_close,
                 )
-                self._ws.run_forever()
+                # Pings detect half-open/dead connections that would otherwise
+                # leave run_forever() blocked forever without any error.
+                self._ws.run_forever(
+                    ping_interval=self.ping_interval,
+                    ping_timeout=self.ping_timeout,
+                )
             except Exception:
                 logger.exception("ARI WebSocket connection failed")
 
-            # Check for stop signal during reconnect sleep delay
-            if self._stop_event.wait(timeout=3):
+            if self._stop_event.is_set():
                 break
+
+            # Connection was up, so this is a fresh drop: retry fast
+            if self._connected:
+                delay = self.reconnect_min_delay
+
+            logger.info(f"Reconnecting ARI WebSocket in {delay}s...")
+            if self._stop_event.wait(timeout=delay):
+                break
+            delay = min(delay * 2, self.reconnect_max_delay)
 
     def start(self):
         """Starts the ARI WebSocket connection in a background daemon thread."""
